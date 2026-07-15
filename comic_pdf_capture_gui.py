@@ -1,180 +1,753 @@
 from __future__ import annotations
 
-import json, shutil, sys, threading, time
+import hashlib
+import json
+import sys
+import threading
+import time
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import (
+    TimeoutError as PlaywrightTimeoutError,
+    sync_playwright,
+)
 
 
-def base_dir() -> Path:
-    return Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
+class ComicCaptureApp(tk.Tk):
+    """自动点击漫画图片、截图并合并为 PDF。"""
 
+    VIEWPORT_WIDTH = 1740
+    VIEWPORT_HEIGHT = 862
 
-def tesseract_path() -> str | None:
-    for p in [base_dir()/"tesseract"/"tesseract.exe", Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")]:
-        if p.exists():
-            return str(p)
-    return shutil.which("tesseract")
-
-
-class App(tk.Tk):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.title("漫画截图、OCR 与 PDF")
-        self.geometry("730x560")
+
+        self.title("漫画自动截图与 PDF")
+        self.geometry("760x650")
         self.resizable(False, False)
-        self.url = tk.StringVar(value="https://weread.qq.com/")
-        self.out = tk.StringVar(value=str(Path.home()/"Desktop"/"ComicOutput"))
-        self.wait = tk.StringVar(value="1.2")
-        self.max_pages = tk.StringVar(value="1000")
-        self.min_area = tk.StringVar(value="120000")
-        self.status = tk.StringVar(value="等待开始")
-        self.go = threading.Event()
 
-        fields = [
-            ("阅读页网址", self.url), ("输出文件夹", self.out),
-            ("翻页等待（秒）", self.wait), ("最大跨页数", self.max_pages),
-            ("图片最小面积", self.min_area),
-        ]
-        for i,(lab,var) in enumerate(fields):
-            ttk.Label(self,text=lab).grid(row=i,column=0,sticky="w",padx=12,pady=7)
-            ttk.Entry(self,textvariable=var,width=62 if i<2 else 18).grid(row=i,column=1,sticky="w",padx=12,pady=7)
-        ttk.Button(self,text="选择",command=self.pick).grid(row=1,column=2,padx=8)
-        self.open_btn=ttk.Button(self,text="打开 Edge",command=self.start)
-        self.open_btn.grid(row=5,column=0,columnspan=3,pady=15)
-        self.go_btn=ttk.Button(self,text="已登录并进入正文第一页，开始",command=self.signal,state="disabled")
-        self.go_btn.grid(row=6,column=0,columnspan=3,pady=5)
-        ttk.Separator(self).grid(row=7,column=0,columnspan=3,sticky="ew",padx=12,pady=12)
-        ttk.Label(self,justify="left",text=(
-            "流程：识别当前左右大图 → 从左到右点击 → 截取放大图 → 中文 OCR → 关闭放大图 → 下一页。\n"
-            "输出 screenshots.pdf、ocr_text.txt 和 pages 图片文件夹。\n\n"
-            "仅用于你拥有且平台允许离线保存的内容。网站结构变化时，可能需要调整图片最小面积。"
-        )).grid(row=8,column=0,columnspan=3,sticky="w",padx=18,pady=6)
-        ttk.Label(self,textvariable=self.status,wraplength=680).grid(row=9,column=0,columnspan=3,sticky="w",padx=18,pady=14)
+        default_output = Path.home() / "Desktop" / "ComicOutput"
 
-    def pick(self):
-        p=filedialog.askdirectory(initialdir=self.out.get())
-        if p:self.out.set(p)
+        self.url_var = tk.StringVar(value="https://weread.qq.com/")
+        self.output_dir_var = tk.StringVar(value=str(default_output))
+        self.page_wait_var = tk.StringVar(value="1.5")
+        self.capture_wait_var = tk.StringVar(value="2.0")
+        self.max_spreads_var = tk.StringVar(value="1000")
+        self.min_area_var = tk.StringVar(value="120000")
+        self.status_var = tk.StringVar(value="等待开始")
 
-    def signal(self):
-        self.go.set(); self.go_btn.config(state="disabled"); self.status.set("处理中，请不要操作浏览器。")
+        self._continue_event = threading.Event()
 
-    def set_status(self,s): self.after(0,lambda:self.status.set(s))
-    def done(self,ok,s):
-        def f():
-            self.open_btn.config(state="normal"); self.go_btn.config(state="disabled"); self.status.set(s)
-            (messagebox.showinfo if ok else messagebox.showerror)("完成" if ok else "失败",s)
-        self.after(0,f)
+        self._build_ui()
 
-    def start(self):
+    def _build_ui(self) -> None:
+        padding = {"padx": 10, "pady": 6}
+        row = 0
+
+        ttk.Label(self, text="阅读页网址").grid(
+            row=row, column=0, sticky="w", **padding
+        )
+        ttk.Entry(
+            self,
+            textvariable=self.url_var,
+            width=68,
+        ).grid(row=row, column=1, columnspan=2, **padding)
+
+        row += 1
+        ttk.Label(self, text="输出文件夹").grid(
+            row=row, column=0, sticky="w", **padding
+        )
+        ttk.Entry(
+            self,
+            textvariable=self.output_dir_var,
+            width=54,
+        ).grid(row=row, column=1, **padding)
+        ttk.Button(
+            self,
+            text="选择",
+            command=self.choose_output_directory,
+        ).grid(row=row, column=2, **padding)
+
+        row += 1
+        ttk.Label(self, text="翻页等待（秒）").grid(
+            row=row, column=0, sticky="w", **padding
+        )
+        ttk.Entry(
+            self,
+            textvariable=self.page_wait_var,
+            width=15,
+        ).grid(row=row, column=1, sticky="w", **padding)
+        ttk.Label(
+            self,
+            text="点击“下一页”后等待",
+        ).grid(row=row, column=2, sticky="w", **padding)
+
+        row += 1
+        ttk.Label(self, text="截屏等待（秒）").grid(
+            row=row, column=0, sticky="w", **padding
+        )
+        ttk.Entry(
+            self,
+            textvariable=self.capture_wait_var,
+            width=15,
+        ).grid(row=row, column=1, sticky="w", **padding)
+        ttk.Label(
+            self,
+            text="图片放大并稳定后额外等待",
+        ).grid(row=row, column=2, sticky="w", **padding)
+
+        row += 1
+        ttk.Label(self, text="最大跨页数").grid(
+            row=row, column=0, sticky="w", **padding
+        )
+        ttk.Entry(
+            self,
+            textvariable=self.max_spreads_var,
+            width=15,
+        ).grid(row=row, column=1, sticky="w", **padding)
+
+        row += 1
+        ttk.Label(self, text="图片最小面积").grid(
+            row=row, column=0, sticky="w", **padding
+        )
+        ttk.Entry(
+            self,
+            textvariable=self.min_area_var,
+            width=15,
+        ).grid(row=row, column=1, sticky="w", **padding)
+        ttk.Label(
+            self,
+            text="识别不到图片时可调低到 80000",
+        ).grid(row=row, column=2, sticky="w", **padding)
+
+        row += 1
+        self.open_button = ttk.Button(
+            self,
+            text="打开 Microsoft Edge",
+            command=self.start_browser,
+        )
+        self.open_button.grid(row=row, column=0, columnspan=3, pady=14)
+
+        row += 1
+        self.start_button = ttk.Button(
+            self,
+            text="已经登录并进入正文第一页，开始自动处理",
+            command=self.signal_start,
+            state="disabled",
+        )
+        self.start_button.grid(row=row, column=0, columnspan=3, pady=6)
+
+        row += 1
+        ttk.Separator(self).grid(
+            row=row,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            padx=10,
+            pady=10,
+        )
+
+        row += 1
+        instructions = (
+            "程序流程：\n"
+            "1. 打开 Edge 后，手动登录并进入正文第一页。\n"
+            "2. 程序自动识别当前页面里的大图片，并按从左到右排序。\n"
+            "3. 逐张点击，等待图片放大并稳定后截图。\n"
+            "4. 截图后自动按 Escape，并点击黑色空白区域关闭放大层。\n"
+            "5. 当前页处理完成后自动点击“下一页”。\n"
+            "6. 最终生成 screenshots.pdf 和 pages 图片文件夹。\n\n"
+            "仅用于你拥有、已购买且平台允许离线保存的内容。"
+        )
+        ttk.Label(
+            self,
+            text=instructions,
+            justify="left",
+        ).grid(
+            row=row,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=18,
+            pady=6,
+        )
+
+        row += 1
+        ttk.Label(
+            self,
+            textvariable=self.status_var,
+            wraplength=700,
+        ).grid(
+            row=row,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=18,
+            pady=12,
+        )
+
+    def choose_output_directory(self) -> None:
+        selected = filedialog.askdirectory(
+            initialdir=self.output_dir_var.get()
+        )
+        if selected:
+            self.output_dir_var.set(selected)
+
+    def signal_start(self) -> None:
+        self._continue_event.set()
+        self.start_button.config(state="disabled")
+        self.status_var.set("正在自动截图，请不要操作浏览器。")
+
+    def start_browser(self) -> None:
         try:
-            wait=float(self.wait.get()); max_pages=int(self.max_pages.get()); min_area=int(self.min_area.get())
+            page_wait = float(self.page_wait_var.get())
+            capture_wait = float(self.capture_wait_var.get())
+            max_spreads = int(self.max_spreads_var.get())
+            min_area = int(self.min_area_var.get())
+
+            if page_wait < 0 or capture_wait < 0:
+                raise ValueError
+            if max_spreads <= 0 or min_area <= 0:
+                raise ValueError
         except ValueError:
-            messagebox.showerror("参数错误","等待时间、最大跨页数或图片面积格式错误。") ; return
-        tess=tesseract_path()
-        if not tess:
-            messagebox.showerror("缺少 OCR 引擎","请使用完整便携包，并让 tesseract 文件夹与 EXE 同目录。") ; return
-        pytesseract.pytesseract.tesseract_cmd=tess
-        self.open_btn.config(state="disabled"); self.go_btn.config(state="normal")
-        threading.Thread(target=self.worker,args=(self.url.get(),Path(self.out.get()),wait,max_pages,min_area),daemon=True).start()
+            messagebox.showerror(
+                "参数错误",
+                "等待时间、最大跨页数或图片最小面积格式不正确。",
+            )
+            return
+
+        url = self.url_var.get().strip()
+        output_dir = Path(self.output_dir_var.get().strip())
+
+        if not url:
+            messagebox.showerror("参数错误", "阅读页网址不能为空。")
+            return
+
+        self.open_button.config(state="disabled")
+        self.start_button.config(state="normal")
+        self.status_var.set(
+            "正在打开 Edge。请登录，并进入漫画正文第一页。"
+        )
+
+        args = (
+            url,
+            output_dir,
+            page_wait,
+            capture_wait,
+            max_spreads,
+            min_area,
+        )
+        threading.Thread(
+            target=self.worker,
+            args=args,
+            daemon=True,
+        ).start()
+
+    def set_status(self, text: str) -> None:
+        self.after(0, lambda: self.status_var.set(text))
+
+    def finish(self, success: bool, text: str) -> None:
+        def done() -> None:
+            self.open_button.config(state="normal")
+            self.start_button.config(state="disabled")
+            self.status_var.set(text)
+
+            if success:
+                messagebox.showinfo("完成", text)
+            else:
+                messagebox.showerror("失败", text)
+
+        self.after(0, done)
 
     @staticmethod
-    def candidates(page,min_area):
-        return page.evaluate(f"""() => {{
-          const out=[]; const seen=new Set();
-          for (const el of document.querySelectorAll('img,canvas,svg,[role="img"]')) {{
-            const r=el.getBoundingClientRect(), s=getComputedStyle(el);
-            if(r.width<180||r.height<220||r.width*r.height<{min_area}) continue;
-            if(r.bottom<80||r.top>innerHeight-40||s.display==='none'||s.visibility==='hidden'||Number(s.opacity)<.15) continue;
-            const k=[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)].join(',');
-            if(seen.has(k)) continue; seen.add(k);
-            out.push({{x:r.left+r.width/2,y:r.top+r.height/2,left:r.left,top:r.top,width:r.width,height:r.height}});
-          }}
-          out.sort((a,b)=>a.left-b.left||a.top-b.top); return out.slice(0,4);
-        }}""")
+    def images_to_pdf(
+        image_paths: list[Path],
+        output_path: Path,
+    ) -> None:
+        if not image_paths:
+            raise RuntimeError("没有截取到任何图片。")
 
-    @staticmethod
-    def largest(page):
-        return page.evaluate("""() => {
-          let best=null;
-          for(const el of document.querySelectorAll('img,canvas,svg,[role="img"]')){
-            const r=el.getBoundingClientRect(),s=getComputedStyle(el);
-            if(r.width<250||r.height<300||r.bottom<=0||r.top>=innerHeight||s.display==='none'||s.visibility==='hidden')continue;
-            const area=Math.max(0,Math.min(r.right,innerWidth)-Math.max(r.left,0))*Math.max(0,Math.min(r.bottom,innerHeight)-Math.max(r.top,0));
-            if(!best||area>best.area)best={left:r.left,top:r.top,width:r.width,height:r.height,area};
-          } return best;
-        }""")
+        opened_images: list[Image.Image] = []
 
-    @staticmethod
-    def ocr(path):
-        with Image.open(path) as im:
-            return pytesseract.image_to_string(ImageOps.autocontrast(im.convert('L')),lang='chi_sim+eng',config='--psm 6').strip()
-
-    @staticmethod
-    def pdf(paths,out):
-        ims=[Image.open(p).convert('RGB') for p in paths]
         try:
-            if not ims: raise RuntimeError('没有截取到图片')
-            ims[0].save(out,'PDF',save_all=True,append_images=ims[1:],resolution=150)
+            for image_path in image_paths:
+                opened_images.append(
+                    Image.open(image_path).convert("RGB")
+                )
+
+            first = opened_images[0]
+            rest = opened_images[1:]
+
+            first.save(
+                output_path,
+                "PDF",
+                save_all=True,
+                append_images=rest,
+                resolution=150,
+            )
         finally:
-            for im in ims: im.close()
+            for image in opened_images:
+                image.close()
 
-    def worker(self,url,out_dir,wait,max_pages,min_area):
+    @staticmethod
+    def candidate_image_script(min_area: int) -> str:
+        """
+        返回当前页面中较大的 img/canvas/svg 元素。
+        结果按照从左到右、从上到下排序。
+        """
+        return f"""
+        () => {{
+            const minimumArea = {min_area};
+            const selectors = [
+                'img',
+                'canvas',
+                'svg',
+                '[role="img"]'
+            ];
+
+            const result = [];
+            const seen = new Set();
+
+            for (const element of document.querySelectorAll(selectors.join(','))) {{
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+
+                if (rect.width < 180 || rect.height < 220) continue;
+                if (rect.width * rect.height < minimumArea) continue;
+                if (rect.bottom < 80 || rect.top > innerHeight - 40) continue;
+                if (rect.right < innerWidth * 0.08) continue;
+                if (rect.left > innerWidth * 0.92) continue;
+
+                if (
+                    style.display === 'none' ||
+                    style.visibility === 'hidden' ||
+                    Number(style.opacity) < 0.15
+                ) continue;
+
+                const key = [
+                    Math.round(rect.left),
+                    Math.round(rect.top),
+                    Math.round(rect.width),
+                    Math.round(rect.height)
+                ].join(',');
+
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                result.push({{
+                    x: rect.left + rect.width / 2,
+                    y: rect.top + rect.height / 2,
+                    left: rect.left,
+                    top: rect.top,
+                    width: rect.width,
+                    height: rect.height,
+                    area: rect.width * rect.height
+                }});
+            }}
+
+            result.sort((a, b) => {{
+                if (Math.abs(a.left - b.left) > 20) {{
+                    return a.left - b.left;
+                }}
+                return a.top - b.top;
+            }});
+
+            return result.slice(0, 4);
+        }}
+        """
+
+    @staticmethod
+    def largest_visible_image_script() -> str:
+        """
+        找到放大层中当前可见面积最大的图片元素。
+        """
+        return """
+        () => {
+            const selectors = [
+                'img',
+                'canvas',
+                'svg',
+                '[role="img"]'
+            ];
+
+            let best = null;
+
+            for (const element of document.querySelectorAll(selectors.join(','))) {
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+
+                if (rect.width < 250 || rect.height < 300) continue;
+                if (rect.bottom <= 0 || rect.top >= innerHeight) continue;
+                if (
+                    style.display === 'none' ||
+                    style.visibility === 'hidden' ||
+                    Number(style.opacity) < 0.2
+                ) continue;
+
+                const visibleWidth = Math.max(
+                    0,
+                    Math.min(rect.right, innerWidth) - Math.max(rect.left, 0)
+                );
+
+                const visibleHeight = Math.max(
+                    0,
+                    Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0)
+                );
+
+                const visibleArea = visibleWidth * visibleHeight;
+
+                if (!best || visibleArea > best.area) {
+                    best = {
+                        left: rect.left,
+                        top: rect.top,
+                        width: rect.width,
+                        height: rect.height,
+                        area: visibleArea
+                    };
+                }
+            }
+
+            return best;
+        }
+        """
+
+    def wait_until_visual_stable(
+        self,
+        page,
+        extra_wait: float,
+        timeout: float = 8.0,
+    ) -> None:
+        """
+        连续检测可视区域截图是否稳定。
+        稳定后，再额外等待用户设置的时间。
+        """
+        start = time.time()
+        previous_hash: str | None = None
+        stable_count = 0
+
+        while time.time() - start < timeout:
+            screenshot_bytes = page.screenshot(full_page=False)
+            current_hash = hashlib.sha256(
+                screenshot_bytes
+            ).hexdigest()
+
+            if current_hash == previous_hash:
+                stable_count += 1
+                if stable_count >= 2:
+                    break
+            else:
+                stable_count = 0
+                previous_hash = current_hash
+
+            time.sleep(0.35)
+
+        if extra_wait > 0:
+            time.sleep(extra_wait)
+
+    def close_enlarged_image(self, page) -> None:
+        """
+        先按 Escape。
+        若网站不响应 Escape，再点击放大图片周围的黑色空白区域。
+        """
+        page.keyboard.press("Escape")
+        time.sleep(0.3)
+
+        viewport = page.viewport_size or {
+            "width": self.VIEWPORT_WIDTH,
+            "height": self.VIEWPORT_HEIGHT,
+        }
+
+        width = viewport["width"]
+        height = viewport["height"]
+
+        close_points = [
+            (45, height / 2),
+            (width - 45, height / 2),
+            (width / 2, 30),
+            (width / 2, height - 30),
+        ]
+
+        for x, y in close_points:
+            try:
+                page.mouse.click(x, y)
+                time.sleep(0.35)
+
+                next_button = page.get_by_text(
+                    "下一页",
+                    exact=True,
+                ).last
+
+                if (
+                    next_button.count() > 0
+                    and next_button.is_visible()
+                ):
+                    return
+            except Exception:
+                continue
+
+    def capture_enlarged_image(
+        self,
+        page,
+        output_path: Path,
+    ) -> None:
+        rect = page.evaluate(
+            self.largest_visible_image_script()
+        )
+
+        if not rect:
+            page.screenshot(
+                path=str(output_path),
+                full_page=False,
+            )
+            return
+
+        x = max(0, float(rect["left"]))
+        y = max(0, float(rect["top"]))
+
+        width = min(
+            float(rect["width"]),
+            self.VIEWPORT_WIDTH - x,
+        )
+        height = min(
+            float(rect["height"]),
+            self.VIEWPORT_HEIGHT - y,
+        )
+
+        if width < 50 or height < 50:
+            page.screenshot(
+                path=str(output_path),
+                full_page=False,
+            )
+            return
+
+        page.screenshot(
+            path=str(output_path),
+            clip={
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+            },
+        )
+
+    def next_button_is_disabled(self, next_button) -> bool:
+        classes = (
+            next_button.get_attribute("class") or ""
+        ).lower()
+
+        aria_disabled = next_button.get_attribute(
+            "aria-disabled"
+        )
+
+        disabled_attribute = next_button.get_attribute(
+            "disabled"
+        )
+
+        return (
+            "disabled" in classes
+            or aria_disabled == "true"
+            or disabled_attribute is not None
+        )
+
+    def worker(
+        self,
+        url: str,
+        output_dir: Path,
+        page_wait: float,
+        capture_wait: float,
+        max_spreads: int,
+        min_area: int,
+    ) -> None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        pages_dir = output_dir / "pages"
+        pages_dir.mkdir(exist_ok=True)
+
+        for old_file in pages_dir.glob("*.png"):
+            try:
+                old_file.unlink()
+            except OSError:
+                pass
+
+        captured_images: list[Path] = []
+        previous_spread_signature: str | None = None
+        image_number = 1
+
         try:
-            out_dir.mkdir(parents=True,exist_ok=True); pages=out_dir/'pages'; pages.mkdir(exist_ok=True)
-            for p in pages.glob('*.png'): p.unlink(missing_ok=True)
-            images=[]; texts=[]; seq=1
-            with sync_playwright() as p:
-                browser=p.chromium.launch(channel='msedge',headless=False,args=['--start-maximized'])
-                ctx=browser.new_context(viewport={'width':1740,'height':862},device_scale_factor=1)
-                page=ctx.new_page(); page.goto(url,wait_until='domcontentloaded')
-                self.go.clear(); self.go.wait()
-                for spread in range(1,max_pages+1):
-                    time.sleep(wait); cs=self.candidates(page,min_area)
-                    if not cs: raise RuntimeError(f'第 {spread} 跨页没有识别到图片，请把“图片最小面积”调小后重试。')
-                    for i,c in enumerate(cs,1):
-                        self.set_status(f'第 {spread} 跨页，第 {i}/{len(cs)} 张')
-                        page.mouse.click(c['x'],c['y']); time.sleep(.8)
-                        r=self.largest(page); shot=pages/f'{seq:04d}.png'
-                        if r:
-                            x=max(0,r['left']); y=max(0,r['top']); w=min(r['width'],1740-x); h=min(r['height'],862-y)
-                            page.screenshot(path=str(shot),clip={'x':x,'y':y,'width':w,'height':h})
-                        else: page.screenshot(path=str(shot),full_page=False)
-                        images.append(shot); texts.append(f'===== 第 {seq} 张 =====\n{self.ocr(shot)}\n'); seq+=1
-                        # 关闭放大图：有些阅读器不响应 Escape，需要点击图片外的黑色遮罩。
-                        page.keyboard.press('Escape')
-                        time.sleep(.25)
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(
+                    channel="msedge",
+                    headless=False,
+                    args=["--start-maximized"],
+                )
 
-                        viewport = page.viewport_size or {'width': 1740, 'height': 862}
-                        close_points = [
-                            (50, viewport['height'] / 2),
-                            (viewport['width'] - 50, viewport['height'] / 2),
-                            (viewport['width'] / 2, 35),
-                        ]
-                        for cx, cy in close_points:
-                            try:
-                                page.mouse.click(cx, cy)
-                                time.sleep(.3)
-                                test_next = page.get_by_text('下一页', exact=True).last
-                                if test_next.count() and test_next.is_visible():
-                                    break
-                            except Exception:
-                                pass
+                context = browser.new_context(
+                    viewport={
+                        "width": self.VIEWPORT_WIDTH,
+                        "height": self.VIEWPORT_HEIGHT,
+                    },
+                    device_scale_factor=1,
+                )
 
-                    nxt=page.get_by_text('下一页',exact=True).last
-                    if nxt.count()==0 or not nxt.is_visible(): break
-                    cls=(nxt.get_attribute('class') or '').lower()
-                    if 'disabled' in cls or nxt.get_attribute('aria-disabled')=='true' or nxt.get_attribute('disabled') is not None: break
-                    try: nxt.click(timeout=5000)
-                    except PlaywrightTimeoutError: break
-                    time.sleep(wait)
+                page = context.new_page()
+                page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                )
+
+                self._continue_event.clear()
+                self._continue_event.wait()
+
+                for spread_number in range(
+                    1,
+                    max_spreads + 1,
+                ):
+                    time.sleep(page_wait)
+
+                    candidates = page.evaluate(
+                        self.candidate_image_script(min_area)
+                    )
+
+                    if candidates:
+                        spread_signature = json.dumps(
+                            [
+                                (
+                                    round(item["left"]),
+                                    round(item["top"]),
+                                    round(item["width"]),
+                                    round(item["height"]),
+                                )
+                                for item in candidates
+                            ],
+                            ensure_ascii=False,
+                        )
+
+                        if (
+                            spread_signature
+                            == previous_spread_signature
+                        ):
+                            self.set_status(
+                                "检测到页面没有变化，自动停止。"
+                            )
+                            break
+
+                        previous_spread_signature = (
+                            spread_signature
+                        )
+
+                        for index, candidate in enumerate(
+                            candidates,
+                            start=1,
+                        ):
+                            self.set_status(
+                                f"第 {spread_number} 跨页，"
+                                f"第 {index}/{len(candidates)} 张："
+                                "正在点击并等待画面稳定。"
+                            )
+
+                            page.mouse.click(
+                                candidate["x"],
+                                candidate["y"],
+                            )
+
+                            self.wait_until_visual_stable(
+                                page,
+                                capture_wait,
+                            )
+
+                            output_path = (
+                                pages_dir
+                                / f"{image_number:04d}.png"
+                            )
+
+                            self.capture_enlarged_image(
+                                page,
+                                output_path,
+                            )
+
+                            captured_images.append(
+                                output_path
+                            )
+                            image_number += 1
+
+                            self.close_enlarged_image(page)
+
+                    else:
+                        self.set_status(
+                            f"第 {spread_number} 跨页未识别到大图，"
+                            "保存当前视口截图。"
+                        )
+
+                        output_path = (
+                            pages_dir
+                            / f"{image_number:04d}_spread.png"
+                        )
+
+                        page.screenshot(
+                            path=str(output_path),
+                            full_page=False,
+                        )
+
+                        captured_images.append(output_path)
+                        image_number += 1
+
+                    next_button = page.get_by_text(
+                        "下一页",
+                        exact=True,
+                    ).last
+
+                    if (
+                        next_button.count() == 0
+                        or not next_button.is_visible()
+                    ):
+                        self.set_status(
+                            "没有找到“下一页”按钮，自动停止。"
+                        )
+                        break
+
+                    if self.next_button_is_disabled(
+                        next_button
+                    ):
+                        self.set_status(
+                            "“下一页”已禁用，已到末页。"
+                        )
+                        break
+
+                    try:
+                        next_button.click(timeout=5000)
+                    except PlaywrightTimeoutError:
+                        self.set_status(
+                            "点击“下一页”超时，自动停止。"
+                        )
+                        break
+
+                    time.sleep(page_wait)
+
                 browser.close()
-            self.pdf(images,out_dir/'screenshots.pdf')
-            (out_dir/'ocr_text.txt').write_text('\n'.join(texts),encoding='utf-8-sig')
-            self.done(True,f'完成，共 {len(images)} 张。\n{out_dir}')
-        except Exception as e: self.done(False,f'运行失败：{e}')
 
-if __name__=='__main__': App().mainloop()
+            pdf_path = output_dir / "screenshots.pdf"
+
+            self.images_to_pdf(
+                captured_images,
+                pdf_path,
+            )
+
+            self.finish(
+                True,
+                f"完成，共保存 {len(captured_images)} 张。\n"
+                f"PDF：{pdf_path}\n"
+                f"单张图片：{pages_dir}",
+            )
+
+        except Exception as exc:
+            self.finish(
+                False,
+                f"运行失败：{exc}",
+            )
+
+
+if __name__ == "__main__":
+    app = ComicCaptureApp()
+    app.mainloop()
