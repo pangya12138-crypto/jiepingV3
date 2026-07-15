@@ -448,44 +448,125 @@ class ComicCaptureApp(tk.Tk):
 
     def close_enlarged_image(self, page) -> None:
         """
-        先按 Escape。
-        若网站不响应 Escape，再点击放大图片周围的黑色空白区域。
+        尽可能可靠地关闭放大图。
+
+        某些阅读器中，“下一页”按钮在遮罩下面仍然算 visible，
+        因此不能只用 is_visible() 判断遮罩是否关闭。
+        这里会：
+        1. 连续按两次 Escape；
+        2. 根据放大图位置，点击真正位于图片外侧的遮罩区域；
+        3. 同时派发 pointer/mouse/click 事件；
+        4. 检查页面是否重新出现至少两张正文大图。
         """
-        page.keyboard.press("Escape")
-        time.sleep(0.3)
+        for _ in range(2):
+            page.keyboard.press("Escape")
+            time.sleep(0.25)
 
         viewport = page.viewport_size or {
             "width": self.VIEWPORT_WIDTH,
             "height": self.VIEWPORT_HEIGHT,
         }
+        width = float(viewport["width"])
+        height = float(viewport["height"])
 
-        width = viewport["width"]
-        height = viewport["height"]
+        enlarged = page.evaluate(
+            self.largest_visible_image_script()
+        )
 
-        close_points = [
-            (45, height / 2),
-            (width - 45, height / 2),
-            (width / 2, 30),
-            (width / 2, height - 30),
-        ]
+        candidate_points: list[tuple[float, float]] = []
 
-        for x, y in close_points:
+        if enlarged:
+            left = float(enlarged["left"])
+            top = float(enlarged["top"])
+            right = left + float(enlarged["width"])
+            bottom = top + float(enlarged["height"])
+
+            # 优先点击离放大图最近、但明确在图片外面的区域。
+            candidate_points.extend([
+                (max(8, left - 30), min(height - 8, max(8, top + enlarged["height"] / 2))),
+                (min(width - 8, right + 30), min(height - 8, max(8, top + enlarged["height"] / 2))),
+                (min(width - 8, max(8, left + enlarged["width"] / 2)), max(8, top - 25)),
+                (min(width - 8, max(8, left + enlarged["width"] / 2)), min(height - 8, bottom + 25)),
+            ])
+
+        # 通用备用点。
+        candidate_points.extend([
+            (20, height / 2),
+            (width - 20, height / 2),
+            (width / 2, 20),
+            (width / 2, height - 20),
+            (20, 20),
+            (width - 20, 20),
+        ])
+
+        # 去重并限制在视口内。
+        unique_points: list[tuple[float, float]] = []
+        seen: set[tuple[int, int]] = set()
+        for x, y in candidate_points:
+            x = min(width - 5, max(5, x))
+            y = min(height - 5, max(5, y))
+            key = (round(x), round(y))
+            if key not in seen:
+                seen.add(key)
+                unique_points.append((x, y))
+
+        click_script = """
+        ({x, y}) => {
+            const target = document.elementFromPoint(x, y);
+            if (!target) return false;
+
+            const options = {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                clientX: x,
+                clientY: y,
+                button: 0,
+                buttons: 1
+            };
+
+            for (const type of [
+                'pointerdown',
+                'mousedown',
+                'pointerup',
+                'mouseup',
+                'click'
+            ]) {
+                const EventClass = type.startsWith('pointer')
+                    ? PointerEvent
+                    : MouseEvent;
+                target.dispatchEvent(new EventClass(type, options));
+            }
+
+            if (typeof target.click === 'function') {
+                target.click();
+            }
+            return true;
+        }
+        """
+
+        for x, y in unique_points:
             try:
+                # 真实鼠标点击一次。
                 page.mouse.click(x, y)
-                time.sleep(0.35)
+                time.sleep(0.2)
 
-                next_button = page.get_by_text(
-                    "下一页",
-                    exact=True,
-                ).last
+                # 再通过 DOM 派发完整事件链，兼容只监听遮罩事件的网站。
+                page.evaluate(click_script, {"x": x, "y": y})
+                time.sleep(0.4)
 
-                if (
-                    next_button.count() > 0
-                    and next_button.is_visible()
-                ):
+                # 遮罩关闭后，正文双页通常会重新出现至少两张大图。
+                candidates = page.evaluate(
+                    self.candidate_image_script(60000)
+                )
+                if len(candidates) >= 2:
                     return
             except Exception:
                 continue
+
+        # 最后再尝试一次 Escape，防止网站动画尚未结束。
+        page.keyboard.press("Escape")
+        time.sleep(0.5)
 
     def capture_enlarged_image(
         self,
