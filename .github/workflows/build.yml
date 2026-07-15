@@ -35,12 +35,26 @@ jobs:
             --collect-all PIL `
             comic_pdf_capture_gui.py
 
-      - name: Package
+      - name: Package portable version
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path portable | Out-Null
           Copy-Item dist\ComicPDF_Capture.exe portable\ComicPDF_Capture.exe
-          Compress-Archive -Path portable\* -DestinationPath ComicPDF_Capture_portable.zip
+
+          @"
+          ComicPDF Capture portable edition
+
+          Requirements:
+          - Windows 10 or Windows 11
+          - Microsoft Edge installed
+
+          Run ComicPDF_Capture.exe.
+          No Python installation is required.
+          "@ | Set-Content -Encoding UTF8 portable\README.txt
+
+          Compress-Archive `
+            -Path portable\* `
+            -DestinationPath ComicPDF_Capture_portable.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
