@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import sys
 import threading
 import time
@@ -294,21 +293,31 @@ class ComicCaptureApp(tk.Tk):
     @staticmethod
     def candidate_image_script(min_area: int) -> str:
         """
-        返回当前页面中较大的 img/canvas/svg 元素。
-        结果按照从左到右、从上到下排序。
+        返回当前页面中两个主要漫画图片。
+
+        网站可能同时用 img、canvas、svg 或 role=img 表示同一张图，
+        所以不能只按坐标完全相同去重。这里使用重叠率去重，
+        并且最多保留左右两张面积最大的独立图片。
         """
         return f"""
         () => {{
             const minimumArea = {min_area};
-            const selectors = [
-                'img',
-                'canvas',
-                'svg',
-                '[role="img"]'
-            ];
+            const selectors = ['img', 'canvas', 'svg', '[role="img"]'];
+            const raw = [];
 
-            const result = [];
-            const seen = new Set();
+            function intersectionRatio(a, b) {{
+                const left = Math.max(a.left, b.left);
+                const top = Math.max(a.top, b.top);
+                const right = Math.min(a.right, b.right);
+                const bottom = Math.min(a.bottom, b.bottom);
+
+                const width = Math.max(0, right - left);
+                const height = Math.max(0, bottom - top);
+                const intersection = width * height;
+                const smaller = Math.min(a.area, b.area);
+
+                return smaller > 0 ? intersection / smaller : 0;
+            }}
 
             for (const element of document.querySelectorAll(selectors.join(','))) {{
                 const rect = element.getBoundingClientRect();
@@ -326,35 +335,38 @@ class ComicCaptureApp(tk.Tk):
                     Number(style.opacity) < 0.15
                 ) continue;
 
-                const key = [
-                    Math.round(rect.left),
-                    Math.round(rect.top),
-                    Math.round(rect.width),
-                    Math.round(rect.height)
-                ].join(',');
-
-                if (seen.has(key)) continue;
-                seen.add(key);
-
-                result.push({{
+                raw.push({{
                     x: rect.left + rect.width / 2,
                     y: rect.top + rect.height / 2,
                     left: rect.left,
                     top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
                     width: rect.width,
                     height: rect.height,
                     area: rect.width * rect.height
                 }});
             }}
 
-            result.sort((a, b) => {{
-                if (Math.abs(a.left - b.left) > 20) {{
-                    return a.left - b.left;
-                }}
-                return a.top - b.top;
-            }});
+            // 先保留面积大的元素，避免同一图片的内层小元素重复入选。
+            raw.sort((a, b) => b.area - a.area);
 
-            return result.slice(0, 4);
+            const distinct = [];
+            for (const item of raw) {{
+                const duplicate = distinct.some(existing =>
+                    intersectionRatio(item, existing) >= 0.80
+                );
+
+                if (!duplicate) {{
+                    distinct.push(item);
+                }}
+
+                if (distinct.length >= 2) break;
+            }}
+
+            // 最终按从左到右排序。
+            distinct.sort((a, b) => a.left - b.left || a.top - b.top);
+            return distinct;
         }}
         """
 
@@ -653,7 +665,6 @@ class ComicCaptureApp(tk.Tk):
                 pass
 
         captured_images: list[Path] = []
-        previous_spread_signature: str | None = None
         image_number = 1
 
         try:
@@ -681,43 +692,37 @@ class ComicCaptureApp(tk.Tk):
                 self._continue_event.clear()
                 self._continue_event.wait()
 
+                previous_page_hash: str | None = None
+
                 for spread_number in range(
                     1,
                     max_spreads + 1,
                 ):
                     time.sleep(page_wait)
 
+                    # 用页面实际画面判断是否翻页成功，而不是用元素坐标判断。
+                    # 不同页的左右图位置通常相同，旧逻辑会误判为重复页面。
+                    current_page_bytes = page.screenshot(full_page=False)
+                    current_page_hash = hashlib.sha256(
+                        current_page_bytes
+                    ).hexdigest()
+
+                    if (
+                        previous_page_hash is not None
+                        and current_page_hash == previous_page_hash
+                    ):
+                        self.set_status(
+                            "翻页后画面没有变化，可能已到末页，自动停止。"
+                        )
+                        break
+
+                    previous_page_hash = current_page_hash
+
                     candidates = page.evaluate(
                         self.candidate_image_script(min_area)
                     )
 
                     if candidates:
-                        spread_signature = json.dumps(
-                            [
-                                (
-                                    round(item["left"]),
-                                    round(item["top"]),
-                                    round(item["width"]),
-                                    round(item["height"]),
-                                )
-                                for item in candidates
-                            ],
-                            ensure_ascii=False,
-                        )
-
-                        if (
-                            spread_signature
-                            == previous_spread_signature
-                        ):
-                            self.set_status(
-                                "检测到页面没有变化，自动停止。"
-                            )
-                            break
-
-                        previous_spread_signature = (
-                            spread_signature
-                        )
-
                         for index, candidate in enumerate(
                             candidates,
                             start=1,
